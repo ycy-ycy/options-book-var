@@ -5,6 +5,9 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
+from scipy.special import xlogy
+from scipy.stats import chi2, binom
+
 from positions import Position, Option
 from hs_data import load_closes, LAMBDA, BURN_IN
 from price_fetcher import PROXY_TICKERS, proxy_moves
@@ -21,7 +24,6 @@ def _book_pnl(book: list[Position], closes: pd.DataFrame, moves: pd.DataFrame, p
         spot = closes.at[prev_day, p.ticker]
         total += p.dollar_pnl(spot, r, prev_day.date(), rate, v)
     return total
-
 
 def backtest_table(book: list[Position], today: date, backtest_window: int=250, rate: float=0, window: int=500, filtered: bool=True) -> tuple[pd.DataFrame, np.ndarray]:
     """One row per backtest day (last = today):
@@ -70,6 +72,24 @@ def backtest_table(book: list[Position], today: date, backtest_window: int=250, 
 
     return bt, np.vstack(sims)
 
+def POF_LR(backtest: pd.DataFrame, alpha: float=0.99) -> tuple[float, float]:
+    """Kupiec POF: LR = -2 ln[L(1 - alpha) / L(x / N)] ~ chi2(1) under H0 (exception rate = 1 - alpha).
+    alpha must be the level of the VaR column (VaR99 -> 0.99)."""
+    N = len(backtest)
+    x = int((backtest["PNL"] < -backtest["VaR"]).sum())
+    p = 1 - alpha
+
+    k = np.arange(N + 1)
+    p_hat = k / N
+
+    log_l0 = xlogy(N - k, 1 - p) + xlogy(k, p)                # xlogy(0, 0) = 0, so x = 0 is fine
+    log_l1 = xlogy(N - k, 1 - p_hat) + xlogy(k, p_hat)
+    lr = -2 * (log_l0 - log_l1)
+
+    p_value = binom.pmf(k, N, p)[lr >= lr[x] - 1e-9].sum()   # P(LR(X) >= LR(x)), 1e-9 for rounding
+    # if chi2 approximation: p_value = chi2.sf(lr[x], df=1)
+    return float(lr[x]), float(p_value)
+
 
 if __name__ == "__main__":
     from positions_loader import load_positions
@@ -77,5 +97,7 @@ if __name__ == "__main__":
     book, today, rate = load_positions("./positions.example.json")
     bt, sims = backtest_table(book, today, rate=rate)
     exceptions = bt[bt["PNL"] < -bt["VaR"]]
+    lr, p = POF_LR(bt)
     print(f"{len(exceptions)} exceptions in {len(bt)} days")
     print(exceptions)
+    print(f"LR = {lr: .3f}, p = {p*100:.1f}%")
